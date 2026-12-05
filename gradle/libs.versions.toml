@@ -1,0 +1,26 @@
+[versions]
+kotlin = "2.4.21"
+logback = "1.5.37"
+hikari = "7.0.2"
+postgresql = "42.7.14"
+testcontainers = "2.0.5"
+bcrypt = "0.10.2"
+swagger-ui = "5.34.0"
+swagger-parser = "2.1.48"
+flyway = "13.13.0"
+
+[libraries]
+logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
+hikari = { module = "com.zaxxer:HikariCP", version.ref = "hikari" }
+postgresql = { module = "org.postgresql:postgresql", version.ref = "postgresql" }
+testcontainers-postgresql = { module = "org.testcontainers:testcontainers-postgresql", version.ref = "testcontainers" }
+bcrypt = { module = "at.favre.lib:bcrypt", version.ref = "bcrypt" }
+swagger-ui = { module = "org.webjars:swagger-ui", version.ref = "swagger-ui" }
+swagger-parser = { module = "io.swagger.parser.v3:swagger-parser-v3", version.ref = "swagger-parser" }
+flyway-core = { module = "org.flywaydb:flyway-core", version.ref = "flyway" }
+flyway-postgresql = { module = "org.flywaydb:flyway-database-postgresql", version.ref = "flyway" }
+
+[plugins]
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
+kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }

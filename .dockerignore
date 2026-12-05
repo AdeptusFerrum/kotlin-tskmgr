@@ -1,0 +1,15 @@
+.git
+.gradle
+.kotlin
+.idea
+build
+frontend/node_modules
+frontend/dist
+.env
+.env.*
+!.env.example
+*.log
+
+# Legacy table files from earlier project snapshots; the current version uses JDBC repositories.
+**/UsersTable.kt
+**/TasksTable.kt

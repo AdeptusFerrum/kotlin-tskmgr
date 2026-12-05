@@ -1,0 +1,1360 @@
+openapi: 3.0.3
+info:
+  title: TaskFlow API
+  version: 1.0.0
+  description: |
+    TaskFlow is a multi-user project-management application. The browser UI is available at /app.
+    Every protected HTTP endpoint requires a short-lived access JWT. Task visibility is always scoped
+    to a workspace membership; the default task scope is personal (assigned to the current user, or
+    created by the current user and still unassigned). The /analytics/me and /calendar endpoints use
+    the same personal scope. Workspace task views require membership and never accept a client-supplied
+    user ID as an authority. Role checks are enforced by the backend on every mutation.
+    Sign up, sign in, and use the accessToken in Authorize. Refresh tokens are opaque, stored only as
+    SHA-256 hashes, rotated on every refresh, and delivered in an HttpOnly SameSite=Lax cookie.
+    Registration always creates a USER and a private workspace with a Personal project. A first
+    administrator can be bootstrapped at startup only when both ADMIN_LOGIN and ADMIN_PASSWORD are set;
+    the password must contain at least 12 characters. Existing accounts are never promoted/reset.
+    Workspace roles are OWNER, MANAGER, MEMBER, and VIEWER. VIEWER is read-only; OWNER/MANAGER manage
+    projects and membership; OWNER/MANAGER/MEMBER can edit tasks. Task creators who are MEMBERS may
+    delete their own tasks. Workspace invitations use one-time random tokens: only SHA-256 hashes are
+    stored, tokens expire after seven days, and invitations can be revoked before acceptance. Archived
+    projects are hidden from normal task APIs.
+    WebSocket /ws/tasks uses a one-use ticket obtained via authenticated POST /notifications/ws-ticket;
+    reusable access tokens are never put in WebSocket URLs. Notification events are best-effort and
+    fan out only to members of the affected workspace. PostgreSQL is the source of truth; Elasticsearch
+    is an optional search index with PostgreSQL fallback. Flyway applies schema changes on startup.
+    Unknown JSON fields are rejected. Errors use the common ApiError format.
+servers:
+  - url: /
+    description: Текущий сервер
+security: []
+tags:
+  - name: Web application
+    description: Browser-based TaskFlow workspace
+  - name: System
+    description: Информация о приложении и документация
+  - name: Auth
+    description: Регистрация, вход и текущий пользователь
+  - name: Tasks
+    description: Создание, чтение, обновление и удаление задач
+  - name: Notifications
+    description: Inbox, refresh-safe WebSocket tickets and task events
+  - name: Workspaces
+    description: Workspaces, projects, members and workspace roles
+  - name: Analytics
+    description: Per-user statistics and calendar views
+  - name: Activity
+    description: Workspace audit trail
+
+paths:
+  /app:
+    get:
+      tags: [Web application]
+      operationId: openWebApplication
+      summary: Open the TaskFlow web application
+      responses:
+        "200":
+          description: Single-page web application
+          content:
+            text/html:
+              schema:
+                type: string
+        "503":
+          description: The frontend bundle has not been built into the backend resources
+  /:
+    get:
+      tags: [System]
+      operationId: getApiInfo
+      summary: Информация об API
+      responses:
+        '200':
+          description: Название приложения, состояние процесса и ссылка на документацию
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiInfo'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /health/live:
+    get:
+      tags: [System]
+      operationId: getLiveness
+      summary: Проверить, что приложение запущено
+      responses:
+        '200':
+          description: Процесс приложения работает
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+  /health/ready:
+    get:
+      tags: [System]
+      operationId: getReadiness
+      summary: Проверить готовность приложения, PostgreSQL и состояния поиска
+      responses:
+        '200':
+          description: PostgreSQL доступен; Elasticsearch может быть UP или DEGRADED (есть fallback в PostgreSQL)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReadinessResponse' }
+        '503':
+          description: База данных недоступна
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReadinessResponse' }
+
+  /auth/register:
+    post:
+      tags: [Auth]
+      operationId: registerUser
+      summary: Зарегистрировать пользователя
+      description: |
+        Логин нормализуется в нижний регистр с обрезкой пробелов по краям.
+        Уникальность проверяется в PostgreSQL, включая одновременные регистрации.
+        Пароль сохраняется как BCrypt-хэш с индивидуальной солью и cost 12.
+        Роль всегда USER. Поле role в запросе запрещено; публичного создания ADMIN нет.
+      requestBody:
+        $ref: '#/components/requestBodies/Credentials'
+      responses:
+        '201':
+          description: Пользователь создан; пароль и хэш не возвращаются
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Логин уже занят; существующий пароль не изменяется
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example: { code: LOGIN_ALREADY_TAKEN, message: Login is already taken }
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: loginUser
+      summary: Войти и получить JWT
+      description: |
+        Проверяет пароль через BCrypt. Неизвестный логин и неверный пароль
+        возвращают одинаковую ошибку INVALID_CREDENTIALS. Ошибки формата — 400.
+      requestBody:
+        $ref: '#/components/requestBodies/Credentials'
+      responses:
+        '200':
+          description: JWT для заголовка Authorization
+          headers:
+            Cache-Control:
+              description: Ответ с токеном не должен сохраняться в кэше
+              schema: { type: string, example: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Неизвестный логин или неверный пароль
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+              example: { code: INVALID_CREDENTIALS, message: Invalid login or password }
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshSession
+      summary: Rotate the HttpOnly refresh token
+      description: |
+        Reads the taskflow_refresh cookie, validates it and rotates it exactly once.
+        A reused revoked token revokes the whole token family. The response sets a new HttpOnly cookie
+        and returns a fresh short-lived access JWT. No refresh token is returned in JSON.
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: A new access token and rotated refresh cookie
+          headers:
+            Set-Cookie:
+              schema: { type: string, example: 'taskflow_refresh=<opaque-token>; Path=/auth; HttpOnly; SameSite=Lax' }
+            Cache-Control:
+              schema: { type: string, example: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenResponse' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logoutSession
+      summary: Revoke the current refresh session
+      security:
+        - cookieAuth: []
+      responses:
+        '204':
+          description: Refresh token revoked and cookie cleared
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      operationId: getCurrentUser
+      summary: Получить текущего пользователя и его роль
+      description: Возвращает актуальную роль из PostgreSQL, без пароля и хэша.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Пользователь, которому принадлежит JWT
+          headers:
+            Cache-Control:
+              schema: { type: string, example: no-store }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /tasks:
+    get:
+      tags: [Tasks]
+      operationId: listTasks
+      security:
+        - bearerAuth: []
+      summary: Получить список задач
+      description: |
+        Требует Bearer JWT. Пользователь видит только задачи workspaces, в которых состоит.
+        scope=mine (по умолчанию) показывает задачи, назначенные текущему пользователю, и созданные им, пока они не назначены;
+        scope=all показывает задачи workspace. Фильтры status, priority, q, from и to можно комбинировать.
+        Результат ограничен страницей;
+        limit по умолчанию 20, максимум 100. offset задаёт количество пропускаемых записей.
+        hasMore показывает наличие следующей страницы. Сортировка по возрастанию ID.
+        Пустая страница возвращает items: [].
+      parameters:
+        - name: workspaceId
+          in: query
+          description: Ограничить активные проекты выбранного workspace
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: projectId
+          in: query
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: scope
+          in: query
+          schema: { type: string, enum: [mine, all], default: mine }
+        - name: priority
+          in: query
+          schema: { $ref: '#/components/schemas/TaskPriority' }
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+        - name: status
+          in: query
+          description: Точное имя статуса в верхнем регистре
+          schema:
+            $ref: '#/components/schemas/TaskStatus'
+        - name: q
+          in: query
+          description: |
+            Подстрока названия без учёта регистра, до 120 символов после обрезки пробелов.
+            Пустая строка не ограничивает список. Символы %, _ и обратная косая черта ищутся буквально.
+          schema: { type: string, example: Kotlin }
+        - name: limit
+          in: query
+          description: Размер страницы (от 1 до 100)
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: offset
+          in: query
+          description: Число записей, которые нужно пропустить (от 0 до 1000000)
+          schema: { type: integer, format: int64, minimum: 0, maximum: 1000000, default: 0 }
+      responses:
+        '200':
+          description: Список задач
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskPageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      tags: [Tasks]
+      operationId: createTask
+      summary: Создать задачу
+      description: Доступно OWNER, MANAGER и MEMBER в активном проекте. ID и createdBy назначаются сервером. При отсутствии projectId используется первый активный личный проект.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTaskRequest'
+      responses:
+        '201':
+          description: Задача создана
+          headers:
+            Location:
+              description: Относительный путь к созданной задаче
+              schema: { type: string, example: /tasks/1 }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /tasks/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+    get:
+      tags: [Tasks]
+      operationId: getTask
+      summary: Получить задачу по ID
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Найденная задача
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/TaskNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    put:
+      tags: [Tasks]
+      operationId: updateTask
+      summary: Полностью обновить задачу
+      description: |
+        title, description и status обязательны. Поля приоритета, дат, исполнителя, родителя,
+        оценки и labels обновляются атомарно. Исполнитель должен быть участником workspace.
+        Изменение возможно только для OWNER, MANAGER или MEMBER текущего workspace.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateTaskRequest'
+      responses:
+        '200':
+          description: Обновлённая задача
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/TaskNotFound'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags: [Tasks]
+      operationId: deleteTask
+      summary: Удалить задачу
+      description: |
+        OWNER и MANAGER могут удалять задачи workspace; MEMBER может удалить только задачу,
+        которую сам создал. VIEWER не может удалять задачи. Доступ всегда проверяется по membership.
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Задача удалена; тело отсутствует
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/TaskNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /ws/tasks:
+    get:
+      tags: [Notifications]
+      operationId: subscribeToTaskChanges
+      summary: Подключиться к уведомлениям WebSocket
+      description: |
+        Сначала вызовите POST /notifications/ws-ticket с Bearer JWT. Ответ содержит случайный
+        одноразовый ticket, действующий не более 30 секунд и не дольше access JWT. Затем откройте
+        ws://localhost:8080/ws/tasks?ticket=<ticket> (wss:// при HTTPS). Повторное использование
+        ticket запрещено. После handshake сервер отправляет READY, затем TASK_CREATED, TASK_UPDATED,
+        TASK_DELETED или TASK_COMMENTED. Сообщения клиента запрещены. Очередь ограничена; медленный
+        клиент отключается с 1013 и должен переподключиться/перезагрузить данные. События не являются
+        гарантированной историей; PostgreSQL остаётся источником истины. Swagger Try it out не является
+        WebSocket-клиентом.
+      responses:
+        '101':
+          description: Переход на WebSocket; дальнейшие сообщения — текстовые кадры JSON
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /workspaces:
+    get:
+      tags: [Workspaces]
+      operationId: listWorkspaces
+      summary: List workspaces the current user belongs to
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Accessible workspaces, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Workspace' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Workspaces]
+      operationId: createWorkspace
+      summary: Create a workspace and its General project
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [name], additionalProperties: false, properties: { name: { type: string, minLength: 1, maxLength: 120 } } }
+      responses:
+        '201': { description: Workspace created, content: { application/json: { schema: { $ref: '#/components/schemas/Workspace' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /workspaces/{workspaceId}/projects:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+    get:
+      tags: [Workspaces]
+      operationId: listProjects
+      summary: List projects in a workspace (including archived projects)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Workspace projects, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Project' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Workspaces]
+      operationId: createProject
+      summary: Create a project (OWNER or MANAGER)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [name], additionalProperties: false, properties: { name: { type: string, minLength: 1, maxLength: 120 }, description: { type: string, maxLength: 1000 } } }
+      responses:
+        '201': { description: Project created, content: { application/json: { schema: { $ref: '#/components/schemas/Project' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /workspaces/{workspaceId}/projects/{projectId}:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+      - $ref: '#/components/parameters/ProjectId'
+    patch:
+      tags: [Workspaces]
+      operationId: updateProject
+      summary: Rename or edit a project (OWNER or MANAGER)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [name], additionalProperties: false, properties: { name: { type: string, minLength: 1, maxLength: 120 }, description: { type: string, maxLength: 1000 } } }
+      responses:
+        '200': { description: Updated project, content: { application/json: { schema: { $ref: '#/components/schemas/Project' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /workspaces/{workspaceId}/projects/{projectId}/archive:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+      - $ref: '#/components/parameters/ProjectId'
+    patch:
+      tags: [Workspaces]
+      operationId: archiveProject
+      summary: Archive or restore a project (OWNER or MANAGER)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [archived], additionalProperties: false, properties: { archived: { type: boolean } } }
+      responses:
+        '200': { description: Updated project state, content: { application/json: { schema: { $ref: '#/components/schemas/Project' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /workspaces/{workspaceId}/members:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+    get:
+      tags: [Workspaces]
+      operationId: listWorkspaceMembers
+      summary: List workspace members
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Members, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/WorkspaceMember' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Workspaces]
+      operationId: addWorkspaceMember
+      summary: Add or update a member role (OWNER or MANAGER)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [login], additionalProperties: false, properties: { login: { type: string }, memberRole: { type: string, enum: [MANAGER, MEMBER, VIEWER], default: MEMBER } } }
+      responses:
+        '201': { description: Membership created or updated, content: { application/json: { schema: { $ref: '#/components/schemas/WorkspaceMember' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /workspaces/{workspaceId}/members/{memberId}:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+      - name: memberId
+        in: path
+        required: true
+        schema: { type: integer, format: int64, minimum: 1 }
+    delete:
+      tags: [Workspaces]
+      operationId: removeWorkspaceMember
+      summary: Remove a member and unassign their outstanding tasks (OWNER or MANAGER)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Member removed; outstanding tasks are returned to unassigned state }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /invitations/accept:
+    post:
+      tags: [Workspaces]
+      operationId: acceptWorkspaceInvitation
+      summary: Accept a one-time workspace invitation
+      description: Requires an authenticated user. Invitation tokens are single-use and expire after seven days.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              additionalProperties: false
+              properties:
+                token: { type: string, minLength: 40, maxLength: 100 }
+      responses:
+        '200':
+          description: The current user joined the workspace with the invited role
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Workspace' }
+        '400': { description: Invalid, expired, revoked or already-used invitation }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /workspaces/{workspaceId}/invitations:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+    get:
+      tags: [Workspaces]
+      operationId: listWorkspaceInvitations
+      summary: List active workspace invitation links (OWNER or MANAGER)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Active invitations; raw tokens are never returned again after creation
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/WorkspaceInvitation' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Workspaces]
+      operationId: createWorkspaceInvitation
+      summary: Create a one-time invitation link (OWNER or MANAGER)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                memberRole: { type: string, enum: [MANAGER, MEMBER, VIEWER], default: MEMBER }
+      responses:
+        '201':
+          description: Invitation created. The raw token is returned once and must be copied by the caller.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreatedWorkspaceInvitation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /workspaces/{workspaceId}/invitations/{invitationId}:
+    parameters:
+      - $ref: '#/components/parameters/WorkspaceId'
+      - name: invitationId
+        in: path
+        required: true
+        schema: { type: integer, format: int64, minimum: 1 }
+    delete:
+      tags: [Workspaces]
+      operationId: revokeWorkspaceInvitation
+      summary: Revoke an active invitation before it is accepted (OWNER or MANAGER)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Invitation revoked }
+        '400': { description: Invitation was not found or is no longer active }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /tasks/{id}/comments:
+    parameters: [{ $ref: '#/components/parameters/TaskId' }]
+    get:
+      tags: [Tasks]
+      operationId: listTaskComments
+      summary: List comments for an accessible task
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Task comments, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/TaskComment' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/TaskNotFound' }
+    post:
+      tags: [Tasks]
+      operationId: addTaskComment
+      summary: Add a comment (OWNER, MANAGER or MEMBER)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [content], additionalProperties: false, properties: { content: { type: string, minLength: 1, maxLength: 4000 } } }
+      responses:
+        '201': { description: Comment created, content: { application/json: { schema: { $ref: '#/components/schemas/TaskComment' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /tasks/{id}/checklist:
+    parameters: [{ $ref: '#/components/parameters/TaskId' }]
+    get:
+      tags: [Tasks]
+      operationId: listChecklistItems
+      summary: List checklist items
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Checklist items, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/ChecklistItem' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Tasks]
+      operationId: addChecklistItem
+      summary: Add a checklist item
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [text], additionalProperties: false, properties: { text: { type: string, minLength: 1, maxLength: 300 } } }
+      responses:
+        '201': { description: Checklist item created, content: { application/json: { schema: { $ref: '#/components/schemas/ChecklistItem' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /tasks/{id}/checklist/{itemId}:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+      - name: itemId
+        in: path
+        required: true
+        schema: { type: integer, format: int64, minimum: 1 }
+    patch:
+      tags: [Tasks]
+      operationId: updateChecklistItem
+      summary: Mark a checklist item complete or incomplete
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [done], additionalProperties: false, properties: { done: { type: boolean } } }
+      responses:
+        '200': { description: Updated checklist item, content: { application/json: { schema: { $ref: '#/components/schemas/ChecklistItem' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /tasks/{id}/dependencies:
+    parameters: [{ $ref: '#/components/parameters/TaskId' }]
+    get:
+      tags: [Tasks]
+      operationId: listTaskDependencies
+      summary: List task dependencies
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Dependencies, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/TaskDependency' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Tasks]
+      operationId: addTaskDependency
+      summary: Add a same-project dependency (cycles are rejected)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [dependsOnTaskId], additionalProperties: false, properties: { dependsOnTaskId: { type: integer, format: int64, minimum: 1 } } }
+      responses:
+        '201': { description: Dependency created or already present, content: { application/json: { schema: { type: object, properties: { created: { type: boolean } } } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /tasks/{id}/dependencies/{dependsOnId}:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+      - name: dependsOnId
+        in: path
+        required: true
+        schema: { type: integer, format: int64, minimum: 1 }
+    delete:
+      tags: [Tasks]
+      operationId: removeTaskDependency
+      summary: Remove a task dependency
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Result, content: { application/json: { schema: { type: object, properties: { deleted: { type: boolean } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /tasks/{id}/attachments:
+    parameters: [{ $ref: '#/components/parameters/TaskId' }]
+    get:
+      tags: [Tasks]
+      operationId: listTaskAttachments
+      summary: List attachments
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Attachments, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/TaskAttachment' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Tasks]
+      operationId: uploadTaskAttachment
+      summary: Upload one attachment, up to 10 MB
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { type: object, required: [file], properties: { file: { type: string, format: binary } } }
+      responses:
+        '201': { description: Attachment stored, content: { application/json: { schema: { $ref: '#/components/schemas/TaskAttachment' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /tasks/{id}/attachments/{attachmentId}/download:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+      - name: attachmentId
+        in: path
+        required: true
+        schema: { type: integer, format: int64, minimum: 1 }
+    get:
+      tags: [Tasks]
+      operationId: downloadTaskAttachment
+      summary: Download an attachment belonging to this task
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Attachment file, content: { application/octet-stream: { schema: { type: string, format: binary } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Attachment was not found or does not belong to this task }
+  /tasks/{id}/attachments/{attachmentId}:
+    parameters:
+      - $ref: '#/components/parameters/TaskId'
+      - name: attachmentId
+        in: path
+        required: true
+        schema: { type: integer, format: int64, minimum: 1 }
+    delete:
+      tags: [Tasks]
+      operationId: deleteTaskAttachment
+      summary: Delete an attachment
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Attachment deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /analytics/me:
+    get:
+      tags: [Analytics]
+      operationId: getMyAnalytics
+      summary: Get the current user's own workload statistics
+      description: Counts tasks assigned to the current user or created by them and still unassigned; does not expose team-wide totals.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: workspaceId
+          in: query
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '200': { description: Personal workload metrics, content: { application/json: { schema: { $ref: '#/components/schemas/TaskAnalytics' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /calendar:
+    get:
+      tags: [Analytics]
+      operationId: getPersonalCalendar
+      summary: Get personal tasks with due dates in a date range
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          schema: { type: string, format: date }
+        - name: workspaceId
+          in: query
+          schema: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '200': { description: Personal calendar tasks, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/TaskResponse' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /audit:
+    get:
+      tags: [Activity]
+      operationId: getWorkspaceAuditLog
+      summary: Get the audit log for an accessible workspace
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: workspaceId
+          in: query
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        '200': { description: Audit events, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /search/tasks:
+    get:
+      tags: [Tasks]
+      operationId: searchWorkspaceTasks
+      summary: Search tasks in an accessible workspace
+      description: Elasticsearch search with PostgreSQL fallback; results are re-checked against PostgreSQL membership and active project state.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: workspaceId
+          in: query
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: projectId
+          in: query
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, minLength: 2, maxLength: 120 }
+      responses:
+        '200': { description: Matching accessible tasks, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/TaskResponse' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /notifications:
+    get:
+      tags: [Notifications]
+      operationId: listNotifications
+      summary: List the current user's notifications
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Personal notification inbox, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/UserNotification' } }, unreadCount: { type: integer, format: int64 } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /notifications/read-all:
+    post:
+      tags: [Notifications]
+      operationId: markAllNotificationsRead
+      summary: Mark all current user's notifications as read
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Updated count, content: { application/json: { schema: { type: object, properties: { updated: { type: integer } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /notifications/ws-ticket:
+    post:
+      tags: [Notifications]
+      operationId: issueWebSocketTicket
+      summary: Issue a short-lived one-use WebSocket ticket
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Ticket to be passed to /ws/tasks, content: { application/json: { schema: { type: object, required: [ticket], properties: { ticket: { type: string } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /notifications/{id}/read:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer, format: int64, minimum: 1 }
+    post:
+      tags: [Notifications]
+      operationId: markNotificationRead
+      summary: Mark one notification as read
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Notification marked read }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Notification not found for the current user }
+
+  /docs:
+    get:
+      tags: [System]
+      operationId: getSwaggerUi
+      summary: Открыть Swagger UI
+      responses:
+        '200':
+          description: Интерактивная документация с локальными JS и CSS
+          content:
+            text/html:
+              schema: { type: string }
+  /openapi.yaml:
+    get:
+      tags: [System]
+      operationId: getOpenApi
+      summary: Скачать спецификацию OpenAPI
+      responses:
+        '200':
+          description: Этот документ в формате YAML
+          content:
+            application/yaml:
+              schema: { type: string }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Access JWT из POST /auth/login. Роль workspace берётся из PostgreSQL и не может быть задана клиентом.
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: taskflow_refresh
+      description: HttpOnly refresh cookie, автоматически устанавливается /auth/login и вращается /auth/refresh.
+
+  parameters:
+    WorkspaceId:
+      name: workspaceId
+      in: path
+      required: true
+      schema: { type: integer, format: int64, minimum: 1 }
+    ProjectId:
+      name: projectId
+      in: path
+      required: true
+      schema: { type: integer, format: int64, minimum: 1 }
+    TaskId:
+      name: id
+      in: path
+      required: true
+      description: Положительный ID задачи в диапазоне Kotlin Long
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+        maximum: 9223372036854775807
+        example: 1
+
+  requestBodies:
+    Credentials:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Credentials'
+
+  schemas:
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [UP] }
+      example: { status: UP }
+    ReadinessResponse:
+      type: object
+      additionalProperties: false
+      required: [status, database]
+      properties:
+        status: { type: string, enum: [UP, DOWN] }
+        database: { type: string, enum: [UP, DOWN] }
+        search: { type: string, enum: [UP, DEGRADED] }
+      example: { status: UP, database: UP, search: UP }
+    ApiInfo:
+      type: object
+      additionalProperties: false
+      required: [name, status, docs]
+      properties:
+        name: { type: string, example: TaskFlow API }
+        status: { type: string, enum: [UP], example: UP }
+        docs: { type: string, example: /docs }
+        app: { type: string, example: /app }
+      example: { name: TaskFlow API, status: UP, docs: /docs, app: /app }
+    NotificationReady:
+      type: object
+      additionalProperties: false
+      required: [type]
+      properties:
+        type: { type: string, enum: [READY] }
+      example: { type: READY }
+    TaskNotification:
+      type: object
+      additionalProperties: false
+      required: [type]
+      properties:
+        type: { type: string, enum: [READY, TASK_CREATED, TASK_UPDATED, TASK_DELETED, TASK_COMMENTED] }
+        taskId: { type: integer, format: int64, minimum: 1, nullable: true }
+      description: Уведомление об изменении; актуальное состояние задачи читается через HTTP API
+      example: { type: TASK_CREATED, taskId: 1 }
+    Credentials:
+      type: object
+      additionalProperties: false
+      required: [login, password]
+      properties:
+        login:
+          type: string
+          description: От 3 до 32 латинских букв, цифр или _ после обрезки пробелов; регистр не учитывается
+          example: student
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 8
+          maxLength: 72
+          description: |
+            От 8 символов, но не более 72 байт UTF-8; строка только из пробелов недопустима.
+            Пробелы и регистр значимы. Для кириллицы/эмодзи ограничение в байтах строже maxLength.
+          example: Study-password-2026!
+      example: { login: student, password: Study-password-2026! }
+    UserResponse:
+      type: object
+      additionalProperties: false
+      required: [id, login, role]
+      properties:
+        id: { type: integer, format: int64, minimum: 1 }
+        login: { type: string }
+        role:
+          $ref: '#/components/schemas/UserRole'
+      example: { id: 1, login: student, role: USER }
+    UserRole:
+      type: string
+      enum: [USER, ADMIN]
+      example: USER
+    TokenResponse:
+      type: object
+      additionalProperties: false
+      required: [accessToken, expiresIn, tokenType]
+      properties:
+        accessToken: { type: string, description: 'JWT с claims iss, aud, iat, exp и строковым userId' }
+        expiresIn: { type: integer, format: int64, minimum: 1, maximum: 86400, description: Срок действия access JWT в секундах (по умолчанию 900) }
+        tokenType: { type: string, enum: [Bearer] }
+      example: { accessToken: '<JWT from login>', expiresIn: 900, tokenType: Bearer }
+    TaskStatus:
+      type: string
+      enum: [TODO, IN_PROGRESS, DONE]
+      example: IN_PROGRESS
+    TaskTitle:
+      type: string
+      description: От 1 до 200 символов после обрезки пробелов по краям; пустое название недопустимо
+      example: Изучить Ktor
+    TaskDescription:
+      type: string
+      description: До 2000 символов после обрезки пробелов по краям; пустая строка разрешена
+      example: Маршруты и JSON
+    CreateTaskRequest:
+      type: object
+      additionalProperties: false
+      required: [title]
+      properties:
+        title:
+          $ref: '#/components/schemas/TaskTitle'
+        description:
+          type: string
+          default: ''
+          description: До 2000 символов после обрезки пробелов по краям
+        status:
+          $ref: '#/components/schemas/TaskStatus'
+        priority:
+          $ref: '#/components/schemas/TaskPriority'
+        projectId: { type: integer, format: int64, minimum: 1, nullable: true }
+        startDate: { type: string, format: date, nullable: true }
+        dueDate: { type: string, format: date, nullable: true }
+        assigneeId: { type: integer, format: int64, minimum: 1, nullable: true }
+        parentTaskId: { type: integer, format: int64, minimum: 1, nullable: true }
+        estimateMinutes: { type: integer, minimum: 1, maximum: 100000, nullable: true }
+        labels: { type: array, maxItems: 10, items: { type: string, minLength: 1, maxLength: 32 } }
+      example: { title: Изучить Ktor, description: Маршруты и JSON, status: IN_PROGRESS, priority: HIGH, labels: [backend] }
+    UpdateTaskRequest:
+      type: object
+      additionalProperties: false
+      required: [title, description, status]
+      properties:
+        title:
+          $ref: '#/components/schemas/TaskTitle'
+        description:
+          $ref: '#/components/schemas/TaskDescription'
+        status:
+          $ref: '#/components/schemas/TaskStatus'
+        priority: { $ref: '#/components/schemas/TaskPriority' }
+        startDate: { type: string, format: date, nullable: true }
+        dueDate: { type: string, format: date, nullable: true }
+        assigneeId: { type: integer, format: int64, minimum: 1, nullable: true }
+        parentTaskId: { type: integer, format: int64, minimum: 1, nullable: true }
+        estimateMinutes: { type: integer, minimum: 1, maximum: 100000, nullable: true }
+        labels: { type: array, maxItems: 10, items: { type: string, minLength: 1, maxLength: 32 } }
+      example: { title: Изучить OpenAPI, description: Документация готова, status: DONE, priority: NORMAL }
+    TaskPageResponse:
+      type: object
+      additionalProperties: false
+      required: [items, limit, offset, hasMore]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/TaskResponse' }
+        limit: { type: integer, minimum: 1, maximum: 100, example: 20 }
+        offset: { type: integer, format: int64, minimum: 0, example: 0 }
+        hasMore: { type: boolean, example: true }
+      example:
+        items:
+          - { id: 1, title: Prepare project, description: Configure Ktor, status: IN_PROGRESS }
+        limit: 20
+        offset: 0
+        hasMore: false
+    TaskResponse:
+      type: object
+      additionalProperties: false
+      required: [id, title, description, status]
+      properties:
+        id: { type: integer, format: int64, minimum: 1 }
+        projectId: { type: integer, format: int64 }
+        workspaceId: { type: integer, format: int64 }
+        title: { $ref: '#/components/schemas/TaskTitle' }
+        description: { $ref: '#/components/schemas/TaskDescription' }
+        status: { $ref: '#/components/schemas/TaskStatus' }
+        priority: { $ref: '#/components/schemas/TaskPriority' }
+        startDate: { type: string, format: date, nullable: true }
+        dueDate: { type: string, format: date, nullable: true }
+        createdBy: { type: integer, format: int64 }
+        assigneeId: { type: integer, format: int64, nullable: true }
+        parentTaskId: { type: integer, format: int64, nullable: true }
+        estimateMinutes: { type: integer, nullable: true }
+        labels: { type: array, items: { type: string } }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time, nullable: true }
+      example: { id: 1, projectId: 1, workspaceId: 1, title: Изучить Ktor, description: Маршруты и JSON, status: IN_PROGRESS, priority: HIGH, createdBy: 1, labels: [backend] }
+    TaskPriority:
+      type: string
+      enum: [LOW, NORMAL, HIGH, URGENT]
+    Workspace:
+      type: object
+      required: [id, name, ownerId, memberRole]
+      properties:
+        id: { type: integer, format: int64 }
+        name: { type: string }
+        ownerId: { type: integer, format: int64 }
+        memberRole: { type: string, enum: [OWNER, MANAGER, MEMBER, VIEWER] }
+    Project:
+      type: object
+      required: [id, workspaceId, name, description, archived]
+      properties:
+        id: { type: integer, format: int64 }
+        workspaceId: { type: integer, format: int64 }
+        name: { type: string }
+        description: { type: string }
+        archived: { type: boolean }
+    WorkspaceMember:
+      type: object
+      required: [userId, login, role]
+      properties:
+        userId: { type: integer, format: int64 }
+        login: { type: string }
+        role: { type: string, enum: [OWNER, MANAGER, MEMBER, VIEWER] }
+    WorkspaceInvitation:
+      type: object
+      required: [id, workspaceId, memberRole, createdAt, expiresAt]
+      properties:
+        id: { type: integer, format: int64 }
+        workspaceId: { type: integer, format: int64 }
+        memberRole: { type: string, enum: [MANAGER, MEMBER, VIEWER] }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+    CreatedWorkspaceInvitation:
+      type: object
+      required: [invitation, token]
+      properties:
+        invitation: { $ref: '#/components/schemas/WorkspaceInvitation' }
+        token: { type: string, description: One-time raw invitation token; only returned at creation }
+    TaskComment:
+      type: object
+      required: [id, taskId, authorId, authorLogin, content, createdAt, updatedAt]
+      properties:
+        id: { type: integer, format: int64 }
+        taskId: { type: integer, format: int64 }
+        authorId: { type: integer, format: int64 }
+        authorLogin: { type: string }
+        content: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    ChecklistItem:
+      type: object
+      required: [id, taskId, text, done, sortOrder, createdBy]
+      properties:
+        id: { type: integer, format: int64 }
+        taskId: { type: integer, format: int64 }
+        text: { type: string }
+        done: { type: boolean }
+        sortOrder: { type: integer }
+        createdBy: { type: integer, format: int64 }
+    TaskDependency:
+      type: object
+      required: [taskId, dependsOnTaskId, dependsOnTitle, dependsOnStatus]
+      properties:
+        taskId: { type: integer, format: int64 }
+        dependsOnTaskId: { type: integer, format: int64 }
+        dependsOnTitle: { type: string }
+        dependsOnStatus: { $ref: '#/components/schemas/TaskStatus' }
+    TaskAttachment:
+      type: object
+      required: [id, taskId, uploadedBy, originalName, contentType, sizeBytes, createdAt]
+      properties:
+        id: { type: integer, format: int64 }
+        taskId: { type: integer, format: int64 }
+        uploadedBy: { type: integer, format: int64 }
+        originalName: { type: string }
+        contentType: { type: string }
+        sizeBytes: { type: integer, format: int64 }
+        createdAt: { type: string, format: date-time }
+    TaskAnalytics:
+      type: object
+      required: [total, todo, inProgress, done, overdue, dueSoon, completedLast7Days, completionRate]
+      properties:
+        total: { type: integer, format: int64 }
+        todo: { type: integer, format: int64 }
+        inProgress: { type: integer, format: int64 }
+        done: { type: integer, format: int64 }
+        overdue: { type: integer, format: int64 }
+        dueSoon: { type: integer, format: int64 }
+        completedLast7Days: { type: integer, format: int64 }
+        completionRate: { type: number, format: double }
+    AuditEntry:
+      type: object
+      required: [id, entityType, action, changes, createdAt]
+      properties:
+        id: { type: integer, format: int64 }
+        actorId: { type: integer, format: int64, nullable: true }
+        actorLogin: { type: string, nullable: true }
+        entityType: { type: string }
+        entityId: { type: integer, format: int64, nullable: true }
+        action: { type: string }
+        changes: { type: string }
+        createdAt: { type: string, format: date-time }
+    UserNotification:
+      type: object
+      required: [id, type, title, body, readAt, createdAt]
+      properties:
+        id: { type: integer, format: int64 }
+        type: { type: string }
+        title: { type: string }
+        body: { type: string }
+        link: { type: string, nullable: true }
+        readAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+    ApiError:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum: [VALIDATION_ERROR, INVALID_REQUEST, INVALID_CREDENTIALS, UNAUTHORIZED, FORBIDDEN, LOGIN_ALREADY_TAKEN, TASK_NOT_FOUND, ROUTE_NOT_FOUND, UNSUPPORTED_MEDIA_TYPE, INTERNAL_ERROR]
+        message: { type: string }
+      example: { code: VALIDATION_ERROR, message: id must be a positive integer }
+
+  responses:
+    BadRequest:
+      description: Ошибка значений (VALIDATION_ERROR) или формы JSON (INVALID_REQUEST)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          examples:
+            validation:
+              value: { code: VALIDATION_ERROR, message: id must be a positive integer }
+            json:
+              value: { code: INVALID_REQUEST, message: Request body must be valid JSON with the expected fields }
+    Unauthorized:
+      description: Нет действительного Bearer JWT; аутентификация выполняется до проверки параметров и тела
+      headers:
+        WWW-Authenticate:
+          schema: { type: string, example: 'Bearer realm="TaskFlow API"' }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: { code: UNAUTHORIZED, message: A valid Bearer token is required }
+    Forbidden:
+      description: JWT действителен, но роль workspace не позволяет выполнить операцию
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: { code: FORBIDDEN, message: Workspace role does not allow this operation }
+    TaskNotFound:
+      description: Задача с таким ID не найдена
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: { code: TASK_NOT_FOUND, message: Task 1 was not found }
+    RouteNotFound:
+      description: Неизвестный путь возвращает 404 с этим JSON, включая отсутствующие файлы документации
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: { code: ROUTE_NOT_FOUND, message: Route was not found }
+    UnsupportedMediaType:
+      description: Тело запроса передано не как application/json
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: { code: UNSUPPORTED_MEDIA_TYPE, message: 'Use Content-Type: application/json' }
+    InternalError:
+      description: Неожиданная ошибка; детали доступны только в серверном журнале
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+          example: { code: INTERNAL_ERROR, message: An unexpected error occurred }
